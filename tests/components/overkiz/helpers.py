@@ -65,6 +65,32 @@ def assert_commands_call(
     ] == [(name, parameters or []) for name, parameters in commands]
 
 
+def assert_action_groups(
+    mock_client: MockOverkizClient,
+    *,
+    device_url: str,
+    action_groups: list[list[tuple[str, list[Any] | None]]],
+) -> None:
+    """Assert every action group sent to the device, in order.
+
+    Each action group is one request against the Overkiz API, which rate limits
+    that category per session, so how many groups a service call needs is part
+    of the contract and not just an implementation detail.
+    """
+    assert mock_client.execute_action_group.await_count == len(action_groups)
+    for await_args, expected_commands in zip(
+        mock_client.execute_action_group.await_args_list, action_groups, strict=True
+    ):
+        kwargs = await_args.kwargs
+        assert kwargs["label"] == "Home Assistant"
+        actions = kwargs["actions"]
+        assert len(actions) == 1
+        assert actions[0].device_url == device_url
+        assert [
+            (command.name, command.parameters or []) for command in actions[0].commands
+        ] == [(name, parameters or []) for name, parameters in expected_commands]
+
+
 def device_state_changed_event(
     device_url: str, device_states: list[dict[str, Any]]
 ) -> DeviceStateChangedEvent:

@@ -2,6 +2,7 @@
 
 from collections.abc import Generator
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 from freezegun.api import FrozenDateTimeFactory
@@ -13,7 +14,10 @@ from syrupy.assertion import SnapshotAssertion
 from homeassistant.components.climate import (
     ATTR_CURRENT_TEMPERATURE,
     ATTR_HVAC_ACTION,
+    ATTR_HVAC_MODE,
     ATTR_PRESET_MODE,
+    ATTR_TARGET_TEMP_HIGH,
+    ATTR_TARGET_TEMP_LOW,
     HVACAction,
     HVACMode,
 )
@@ -23,6 +27,7 @@ from homeassistant.helpers import entity_registry as er
 
 from .conftest import FixtureDevice, MockOverkizClient, SetupOverkizIntegration
 from .helpers import (
+    assert_action_groups,
     assert_command_call,
     async_deliver_events,
     device_available_event,
@@ -68,6 +73,13 @@ THERMOSTAT_HEATING = FixtureDevice(
     "setup/cloud_somfy_tahoma_switch_sc_europe.json",
     "io://1234-5678-5010/386310#1",
     "climate.study_thermostat",
+)
+
+# Atlantic Zone Control 2.0 zone (io:AtlanticPassAPCZoneControlZoneComponent)
+ZONE_CONTROL_ZONE = FixtureDevice(
+    "setup/cloud_atlantic_cozytouch.json",
+    "io://1234-5678-5643/11625574#10",
+    "climate.my_home_zone_control_living_room",
 )
 
 SNAPSHOT_FIXTURES = [
@@ -389,4 +401,82 @@ async def test_thermostat_heating_set_preset_mode(
         device_url=THERMOSTAT_HEATING.device_url,
         command_name="setDerogation",
         parameters=parameters,
+    )
+
+
+REFRESH_MODES_COMMANDS = [
+    ("refreshPassAPCHeatingMode", []),
+    ("refreshPassAPCHeatingProfile", []),
+    ("refreshPassAPCCoolingMode", []),
+    ("refreshPassAPCCoolingProfile", []),
+    ("refreshTargetTemperature", []),
+]
+
+
+@pytest.fixture(name="skip_refresh_delay")
+def fixture_skip_refresh_delay() -> Generator[None]:
+    """Skip the settle delay the zone waits before refreshing its modes."""
+    with patch(
+        "homeassistant.components.overkiz.climate"
+        ".atlantic_pass_apc_zone_control_zone.sleep"
+    ):
+        yield
+
+
+@pytest.mark.parametrize(
+    ("service", "service_data", "commands"),
+    [
+        pytest.param(
+            "set_hvac_mode",
+            {ATTR_HVAC_MODE: HVACMode.OFF},
+            [
+                ("setCoolingOnOffState", ["off"]),
+                ("setHeatingOnOffState", ["off"]),
+            ],
+            id="set_hvac_mode",
+        ),
+        pytest.param(
+            "set_preset_mode",
+            {ATTR_PRESET_MODE: "schedule"},
+            [
+                ("setPassAPCHeatingMode", ["internalScheduling"]),
+                ("setPassAPCCoolingMode", ["internalScheduling"]),
+            ],
+            id="set_preset_mode",
+        ),
+        pytest.param(
+            "set_temperature",
+            {ATTR_TARGET_TEMP_LOW: 19.0, ATTR_TARGET_TEMP_HIGH: 26.0},
+            [
+                ("setHeatingTargetTemperature", [19.0]),
+                ("setCoolingTargetTemperature", [26.0]),
+                ("setDerogationOnOffState", ["on"]),
+            ],
+            id="set_temperature",
+        ),
+    ],
+)
+@pytest.mark.usefixtures("skip_refresh_delay")
+async def test_zone_control_zone_groups_commands(
+    hass: HomeAssistant,
+    mock_client: MockOverkizClient,
+    setup_overkiz_integration: SetupOverkizIntegration,
+    service: str,
+    service_data: dict[str, Any],
+    commands: list[tuple[str, list[Any]]],
+) -> None:
+    """Test a zone service call needs two requests: its commands, then the refresh."""
+    await setup_overkiz_integration(fixture=ZONE_CONTROL_ZONE.fixture)
+
+    await hass.services.async_call(
+        "climate",
+        service,
+        {"entity_id": ZONE_CONTROL_ZONE.entity_id} | service_data,
+        blocking=True,
+    )
+
+    assert_action_groups(
+        mock_client,
+        device_url=ZONE_CONTROL_ZONE.device_url,
+        action_groups=[commands, REFRESH_MODES_COMMANDS],
     )
